@@ -87,7 +87,7 @@
     private let owner: Owner?
     private var opened = false
     private var uploadTasks: [UUID: Task<Void, Never>] = [:]
-    private var endedFor: Set<String> = []
+    private var endings = CnctChatEndings()
     private let images = NSCache<NSString, UIImage>()
     private let log = Logger(subsystem: "com.cnct.sdk", category: "chat")
 
@@ -201,6 +201,7 @@
         switch event {
         case .unauthenticated:
           // Their thirty days ran out. A stranger again: back to where a stranger starts.
+          endings.forget()
           resetConversation()
           land()
         default:
@@ -210,8 +211,7 @@
     }
 
     private func noticeEnded() {
-      guard let conversation = state.conversation, !conversation.isLive, !endedFor.contains(conversation.id) else { return }
-      endedFor.insert(conversation.id)
+      guard endings.ended(by: state) else { return }
       cancelUploads()
       onEvent?(.ended)
     }
@@ -305,7 +305,7 @@
         do {
           try await client.retry(key)
         } catch {
-          notice = sendNotice(error)
+          notice = sendNotice(error, files: message.attachments)
         }
       }
     }
@@ -325,14 +325,17 @@
           onEvent?(.sent)
           if !files.isEmpty { onEvent?(.attachmentSent(count: files.count)) }
         } catch {
-          notice = sendNotice(error)
+          notice = sendNotice(error, files: files)
         }
       }
     }
 
-    private func sendNotice(_ error: any Error) -> Notice {
+    private func sendNotice(_ error: any Error, files: [CnctChatAttachment]) -> Notice {
       switch (error as? CnctError)?.code {
       case .rateLimited: return Notice(key: "slowDown")
+      // Files stay with the conversation they went to, so trying again cannot send them.
+      case .conversationClosed where !files.isEmpty:
+        return Notice(key: "uploadFailed", values: ["name": files[0].filename ?? ""])
       default: return Notice(key: "genericError")
       }
     }
