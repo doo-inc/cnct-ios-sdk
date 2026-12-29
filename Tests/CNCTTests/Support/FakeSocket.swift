@@ -163,7 +163,7 @@ final class EventLog<Element: Sendable>: @unchecked Sendable {
 /// The ceiling is generous because a loaded CI simulator has run this suite twenty-five times slower
 /// than usual; every wait ends the moment its condition holds, so it costs nothing when things are
 /// normal.
-func eventually(within seconds: Double = 20, _ condition: () async -> Bool) async -> Bool {
+func eventually(within seconds: Double = 60, _ condition: () async -> Bool) async -> Bool {
   let deadline = Date().addingTimeInterval(seconds)
   while Date() < deadline {
     if await condition() { return true }
