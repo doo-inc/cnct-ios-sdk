@@ -632,11 +632,14 @@ public actor CnctChatClient {
       if left == before { left = nil }
       throw error
     }
-    // `chat.closed` gets here before the answer does, and the next conversation may have begun on it.
+    // `chat.closed` can get here before the answer does, and the next conversation may have begun on it.
     guard before == chapter else { return }
     closedByUs = true
-    if current.status != .ended { closeConversation() }
+    let unsaid = current.status != .ended
+    if unsaid { closeConversation() }
     teardownSocket()
+    // Or after it, when nobody is listening to that socket any more, so it is said here.
+    if unsaid { emit(.closed) }
     await refreshConversation()
   }
 
