@@ -427,6 +427,36 @@ struct AfterCloseTests {
     await chat.dispose()
   }
 
+  @Test("announces the visitor's own end() where the answer gets here before the frame")
+  func ownEndAnnounced() async throws {
+    let inbox = AssistantInbox()
+    let chat = try await started(inbox)
+    let watch = Watch(chat)
+    // Answered with no frame sent yet, which is an order a real network gives too.
+    inbox.endConversation(silently: true)
+    inbox.stub("POST close", 200, ["ok": true])
+    try await chat.end()
+    #expect(await watch.hears(["closed"]))
+    inbox.endConversation()
+    #expect(await watch.hears(["closed"]))
+    #expect(chat.state.status == .ended)
+    await chat.dispose()
+  }
+
+  @Test("and once where the frame gets here first")
+  func ownEndAnnouncedOnce() async throws {
+    let inbox = AssistantInbox()
+    let chat = try await started(inbox)
+    let watch = Watch(chat)
+    let letGo = inbox.server.hold { $0.url.path == "/api/chat/public/close" }
+    let ending = Task { try await chat.end() }
+    #expect(await eventually { chat.state.status == .ended })
+    letGo()
+    try await ending.value
+    #expect(await watch.hears(["conversation conv_1", "closed"]))
+    await chat.dispose()
+  }
+
   @Test("is not closed by the answer to an end() that the next conversation overtook")
   func overtaken() async throws {
     let inbox = AssistantInbox()
