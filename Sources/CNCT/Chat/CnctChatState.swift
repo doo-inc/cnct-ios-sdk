@@ -15,7 +15,7 @@ public enum CnctChatStatus: String, Sendable, Hashable, CaseIterable {
   /// true, sends still work over HTTP, and the client is already backing off towards a reconnect.
   case offline
 
-  /// The conversation is closed. It cannot be reopened; `start()` a new one.
+  /// The conversation is closed. It cannot be reopened; `start()` or `send()` begins a new one.
   case ended
 }
 
@@ -69,6 +69,10 @@ public struct CnctChatState: Sendable, Hashable {
     status != .idle && status != .ended && conversation?.status != .closed
   }
 
+  /// True when ``CnctChatClient/handOver(reason:phone:)`` works here: the inbox is one where the
+  /// app's own assistant answers.
+  public var canHandOver: Bool { conversation?.handover != nil }
+
   /// Messages that failed to send and are waiting for a retry.
   public var failed: [CnctChatMessage] { messages.filter(\.failed) }
 
@@ -103,7 +107,7 @@ public struct CnctChatState: Sendable, Hashable {
   /// The visitor's last message, when it is the last thing said and the team has read it — where a
   /// UI writes "Seen". Nil after a reply: the reply says it better.
   public var seenMessageId: String? {
-    guard let last = messages.last, last.speaker == .caller, !last.pending, !last.failed, !last.id.isEmpty,
+    guard let last = messages.last, last.isVisitors, !last.pending, !last.failed, !last.id.isEmpty,
       let seenAt = conversation?.seenAt, seenAt >= last.createdAt
     else { return nil }
     return last.id
@@ -158,10 +162,13 @@ public enum CnctChatEvent: Sendable, Hashable {
   /// The other side is typing.
   case typingReceived
 
-  /// The conversation changed — assigned to somebody, snoozed, reopened.
+  /// The conversation changed — assigned to somebody, snoozed, reopened, the line moved — or a new
+  /// one began because something was sent after the last one closed.
   case conversationUpdated(CnctChatConversation)
 
-  /// The conversation was closed, by the visitor or by the business.
+  /// The conversation was closed, by the visitor or by the business. Said late rather than never: a
+  /// close that happened while there was no socket is announced when the session is read back, or
+  /// when the next message is refused.
   case closed
 
   /// Something failed. Also in ``CnctChatState/error``.

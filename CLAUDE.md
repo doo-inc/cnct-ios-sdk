@@ -89,5 +89,6 @@ spec first, so the three SDKs add them together.
   `screenshots` artifact.
 - The version lives in `CnctConfig.sdkVersion`, the newest CHANGELOG heading and the README's
   install line; `VersionTests` and the release workflow hold them together.
-- Bump `CnctConfig.sdkVersion` and the CHANGELOG together. Do not tag — releases are Isa's call.
+- Bump `CnctConfig.sdkVersion` and the CHANGELOG together. Do not tag — Mazen approves
+  releases, each tag separately (since 2026-12-28).
 - Open a pull request into `main`; do not merge it.

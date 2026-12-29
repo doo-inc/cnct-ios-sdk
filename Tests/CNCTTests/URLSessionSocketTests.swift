@@ -189,6 +189,8 @@
               "messages": [],
             ]
           )
+        case "/api/chat/public/session" where token.get == "expired":
+          return (401, ["error": "That session has expired."])
         case "/api/chat/public/session":
           return (200, ["conversation": ["status": "OPEN", "startedAt": "2026-09-08T09:59:00.000Z"], "messages": []])
         default:
@@ -217,7 +219,8 @@
       #expect(stored.id == "msg_real")
       #expect(!http.paths.contains("/api/chat/public/messages"))
 
-      // A token the socket refuses: the server closes with 1008 and the session is forgotten.
+      // A token the socket refuses: the server closes with 1008, says so when it is read back, and
+      // the session is forgotten.
       await chat.dispose()
       token.set("expired")
       let refused = CnctChatClient(

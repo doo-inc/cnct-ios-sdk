@@ -180,6 +180,43 @@ public struct CnctChatRating: Sendable, Hashable {
   }
 }
 
+/// How a chat stands with the team, on an inbox where the app's own assistant answers and a person is
+/// asked for with ``CnctChatClient/handOver(reason:phone:)``. The words a customer reads while they
+/// wait are the app's to choose: CNCT tells them nothing.
+public struct CnctChatHandover: Sendable, Hashable {
+  /// A person was asked for, and nobody has taken the chat yet.
+  public let waiting: Bool
+
+  /// Somebody who can answer this inbox is online now, busy or not.
+  public let agentsOnline: Bool
+
+  /// Place in line; 1 is next. Nil when not waiting, or where the inbox keeps no number.
+  public let position: Int?
+
+  public init(waiting: Bool, agentsOnline: Bool, position: Int? = nil) {
+    self.waiting = waiting
+    self.agentsOnline = agentsOnline
+    self.position = position
+  }
+
+  /// Nil unless the server sent one.
+  public init?(json: CnctJSON?) {
+    guard let json, json.objectValue != nil else { return nil }
+    self.init(
+      waiting: json["waiting"]?.boolValue ?? false,
+      agentsOnline: json["agentsOnline"]?.boolValue ?? false,
+      position: json["position"]?.truncatedInt
+    )
+  }
+}
+
+/// Who is speaking on the visitor's side of the wire: the customer, or the app's own assistant, whose
+/// lines the app copies in so that a person can read the whole exchange.
+public enum CnctChatAuthor: String, Sendable, Hashable, CaseIterable {
+  case visitor
+  case assistant
+}
+
 /// The state of one of the visitor's conversations.
 public struct CnctChatConversation: Sendable, Hashable, Identifiable {
   /// Empty from a server that predates conversation ids.
@@ -190,7 +227,10 @@ public struct CnctChatConversation: Sendable, Hashable, Identifiable {
   /// When it closed, once it has.
   public internal(set) var closedAt: Date?
 
-  /// True when somebody — an operator or the assistant — is on this thread.
+  /// True when the team has this thread. Where the app's own assistant answers, that is from
+  /// ``CnctChatClient/handOver(reason:phone:)`` until the conversation closes, the wait included — so
+  /// this one field says whether the customer's next message is for the team or for the app's
+  /// assistant.
   public internal(set) var withPerson: Bool
 
   /// The person it is assigned to, by first name and face, where there is one.
@@ -213,6 +253,10 @@ public struct CnctChatConversation: Sendable, Hashable, Identifiable {
   /// messages are in ``CnctChatState/messages``.
   public internal(set) var preview: CnctChatMessage?
 
+  /// Whether anybody is online and where the visitor is in line. **Nil where this chat cannot be
+  /// handed over**: another inbox, or a server older than the call.
+  public internal(set) var handover: CnctChatHandover?
+
   public init(
     id: String = "",
     status: CnctConversationStatus,
@@ -224,7 +268,8 @@ public struct CnctChatConversation: Sendable, Hashable, Identifiable {
     ratable: Bool = false,
     rating: CnctChatRating? = nil,
     lastMessageAt: Date? = nil,
-    preview: CnctChatMessage? = nil
+    preview: CnctChatMessage? = nil,
+    handover: CnctChatHandover? = nil
   ) {
     self.id = id
     self.status = status
@@ -237,6 +282,7 @@ public struct CnctChatConversation: Sendable, Hashable, Identifiable {
     self.rating = rating
     self.lastMessageAt = lastMessageAt
     self.preview = preview
+    self.handover = handover
   }
 
   public init(json: CnctJSON) {
@@ -251,7 +297,8 @@ public struct CnctChatConversation: Sendable, Hashable, Identifiable {
       ratable: json["ratable"]?.boolValue ?? false,
       rating: CnctChatRating(json: json["rating"]),
       lastMessageAt: CnctDates.parse(json["lastMessageAt"]?.stringValue),
-      preview: json["preview"].flatMap { $0.objectValue == nil ? nil : CnctChatMessage(json: $0) }
+      preview: json["preview"].flatMap { $0.objectValue == nil ? nil : CnctChatMessage(json: $0) },
+      handover: CnctChatHandover(json: json["handover"])
     )
   }
 
@@ -269,7 +316,20 @@ public struct CnctChatConversation: Sendable, Hashable, Identifiable {
     if let seenAt = json["seenAt"]?.stringValue { next.seenAt = CnctDates.parse(seenAt) ?? next.seenAt }
     if let ratable = json["ratable"]?.boolValue { next.ratable = ratable }
     if let rating = json["rating"] { next.rating = CnctChatRating(json: rating) }
+    if let handover = json["handover"] { next.handover = CnctChatHandover(json: handover) }
     return next
+  }
+
+  /// Where the app's own assistant answers, the team has the conversation from the hand-over until it
+  /// closes. The server says so only once somebody has taken it, and goes on naming them after.
+  mutating func settle() {
+    guard let handover else { return }
+    if status == .closed {
+      withPerson = false
+      self.handover = CnctChatHandover(waiting: false, agentsOnline: handover.agentsOnline)
+    } else if handover.waiting {
+      withPerson = true
+    }
   }
 }
 
@@ -537,6 +597,11 @@ public struct CnctChatMessage: Sendable, Hashable, Identifiable {
   public let id: String
   public let speaker: CnctSpeaker
 
+  /// ``CnctChatAuthor/assistant`` on a line the app sent for its own assistant. ``speaker`` stays
+  /// ``CnctSpeaker/caller``, because it came from the customer's device; this is what says the
+  /// customer did not write it. Nil otherwise.
+  public let from: CnctChatAuthor?
+
   /// What to render this as. Unrecognised card types arrive as ``CnctMessageType/other``; ``body``
   /// is always safe to show.
   public let type: CnctMessageType
@@ -593,8 +658,10 @@ public struct CnctChatMessage: Sendable, Hashable, Identifiable {
     suggestions: [String] = [],
     replyTo: CnctChatQuote? = nil,
     pending: Bool = false,
-    failed: Bool = false
+    failed: Bool = false,
+    from: CnctChatAuthor? = nil
   ) {
+    self.from = from
     self.id = id
     self.speaker = speaker
     self.type = type
@@ -630,7 +697,8 @@ public struct CnctChatMessage: Sendable, Hashable, Identifiable {
       sender: CnctChatSender.parse(json["sender"]),
       flow: CnctChatFlow(json: json["flow"]),
       suggestions: Array(suggestions.prefix(3)),
-      replyTo: CnctChatQuote(json: json["replyTo"])
+      replyTo: CnctChatQuote(json: json["replyTo"]),
+      from: json["from"]?.stringValue.flatMap(CnctChatAuthor.init(rawValue:))
     )
   }
 
@@ -639,7 +707,8 @@ public struct CnctChatMessage: Sendable, Hashable, Identifiable {
   public static func optimistic(
     clientKey: String,
     body: String,
-    attachments: [CnctChatAttachment] = []
+    attachments: [CnctChatAttachment] = [],
+    from: CnctChatAuthor? = nil
   ) -> CnctChatMessage {
     CnctChatMessage(
       id: "pending_\(clientKey)",
@@ -650,7 +719,8 @@ public struct CnctChatMessage: Sendable, Hashable, Identifiable {
       createdAt: Date(),
       clientKey: clientKey,
       attachments: attachments,
-      pending: true
+      pending: true,
+      from: from
     )
   }
 
@@ -665,6 +735,10 @@ public struct CnctChatMessage: Sendable, Hashable, Identifiable {
     if let flow, let text = flow.text { return text }
     return body
   }
+
+  /// True for the customer's own words: theirs by ``speaker``, and not a line the app copied in for
+  /// its assistant from the same device.
+  public var isVisitors: Bool { speaker == .caller && from != .assistant }
 
   /// True for a message from the business's side — the assistant or a person — with a real id: the
   /// kind of message the visitor reading it is worth telling the team about.

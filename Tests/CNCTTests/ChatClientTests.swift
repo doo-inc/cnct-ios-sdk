@@ -332,7 +332,7 @@ struct ChatClientTests {
   func close1008() async throws {
     let store = CnctMemoryTokenStore()
     let sockets = FakeSocketFactory()
-    let chat = clientWith(chatServer(), store: store, sockets: sockets)
+    let chat = clientWith(chatServer(sessionStatus: 401), store: store, sockets: sockets)
     _ = try await chat.boot()
     try await chat.start(displayName: "Layla")
     let log = EventLog(chat.events)

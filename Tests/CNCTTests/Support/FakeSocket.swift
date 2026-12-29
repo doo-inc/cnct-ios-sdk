@@ -17,8 +17,11 @@ final class FakeSocket: CnctSocket, @unchecked Sendable {
   private let lock = NSLock()
   private var written: [String] = []
   private var closedWith: Int?
+  /// Called with every frame the client writes, for a server that answers as it goes.
+  private let onFrame: (@Sendable (FakeSocket, CnctJSON) -> Void)?
 
-  init() {
+  init(onFrame: (@Sendable (FakeSocket, CnctJSON) -> Void)? = nil) {
+    self.onFrame = onFrame
     (events, continuation) = AsyncStream.makeStream(of: CnctSocketEvent.self)
   }
 
@@ -60,8 +63,9 @@ final class FakeSocket: CnctSocket, @unchecked Sendable {
 
   func send(_ text: String) {
     lock.lock()
-    defer { lock.unlock() }
     written.append(text)
+    lock.unlock()
+    onFrame?(self, (try? JSONDecoder().decode(CnctJSON.self, from: Data(text.utf8))) ?? .null)
   }
 
   func close(code: Int, reason: String?) {
@@ -78,10 +82,13 @@ final class FakeSocketFactory: @unchecked Sendable {
   private let lock = NSLock()
   private var made: [FakeSocket] = []
   private var upgrades: [URLRequest] = []
+  private let onFrame: (@Sendable (FakeSocket, CnctJSON) -> Void)?
+
+  init(onFrame: (@Sendable (FakeSocket, CnctJSON) -> Void)? = nil) { self.onFrame = onFrame }
 
   var make: CnctSocketFactory {
     { [self] request in
-      let socket = FakeSocket()
+      let socket = FakeSocket(onFrame: onFrame)
       lock.lock()
       made.append(socket)
       upgrades.append(request)
@@ -156,7 +163,7 @@ final class EventLog<Element: Sendable>: @unchecked Sendable {
 /// The ceiling is generous because a loaded CI simulator has run this suite twenty-five times slower
 /// than usual; every wait ends the moment its condition holds, so it costs nothing when things are
 /// normal.
-func eventually(within seconds: Double = 20, _ condition: () async -> Bool) async -> Bool {
+func eventually(within seconds: Double = 60, _ condition: () async -> Bool) async -> Bool {
   let deadline = Date().addingTimeInterval(seconds)
   while Date() < deadline {
     if await condition() { return true }

@@ -94,8 +94,8 @@ extension CnctChatRow {
         .group(
           CnctChatGroup(
             id: first.clientKey ?? first.id,
-            mine: first.speaker == .caller,
-            speaker: first.speaker,
+            mine: first.isVisitors,
+            speaker: first.from == .assistant ? .ai : first.speaker,
             sender: first.sender,
             messages: run,
             seen: last.id == seenId && seenId != nil
@@ -135,7 +135,7 @@ extension CnctChatRow {
     if let justNamed {
       rows.append(.thanks(name: justNamed))
     } else if state.conversation != nil, state.visitor?.anonymous == true,
-      state.messages.contains(where: { $0.speaker == .caller && !$0.pending })
+      state.messages.contains(where: { $0.isVisitors && !$0.pending })
     {
       rows.append(.details)
     }
@@ -152,8 +152,10 @@ extension CnctChatRow {
   /// Who a message is from, as one comparable string — what decides where a run starts. A person
   /// and the assistant are different voices; two people are different voices.
   static func signer(_ message: CnctChatMessage) -> String {
-    if message.speaker == .caller { return "you" }
-    guard let sender = message.sender else { return message.speaker == .ai ? "ai:" : "business" }
+    if message.isVisitors { return "you" }
+    guard let sender = message.sender else {
+      return message.speaker == .ai || message.from == .assistant ? "ai:" : "business"
+    }
     return "\(sender.kind.rawValue):\(sender.name ?? ""):\(sender.avatar ?? sender.mascot ?? "")"
   }
 }

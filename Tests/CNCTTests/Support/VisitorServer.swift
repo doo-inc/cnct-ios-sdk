@@ -38,7 +38,9 @@ final class VisitorServer: @unchecked Sendable {
   private let lock = NSLock()
   private var routes: [String: Route] = [:]
   var transcript: [CnctJSON] = [messageJson(id: "msg_0", speaker: "SYSTEM", body: "Hello. How can we help?")]
-  lazy var server = FakeServer { [unowned self] request in self.answer(request) }
+  // Weak, because a client reads the conversation back a moment after a close, which can be after the
+  // test that made this has finished with it.
+  lazy var server = FakeServer { [weak self] request in self?.answer(request) ?? (503, .null) }
 
   init() {}
 

@@ -41,6 +41,9 @@ jobs:
           ")"
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
           xcrun simctl list devices available | grep "$udid"
+          # Started now, so that it has settled by the time the build is done. A simulator that is still
+          # booting takes the whole machine, and tests that wait for an answer give up before it lets go.
+          xcrun simctl boot "$udid"
       - name: Schemes
         run: xcodebuild -list
       # Every test target, CNCTUI's included, on the simulator. The screenshot test renders the
