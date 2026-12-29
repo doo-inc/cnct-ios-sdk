@@ -26,6 +26,9 @@ import Foundation
 /// go over the socket where that is offered and fall back to HTTP where it is not — which covers
 /// both an older server and the ordinary case of the socket being between connections.
 ///
+/// **Nothing typed after a close is lost.** The server refuses to write into a conversation that has
+/// ended. A message sent then starts a new one for the same visitor and goes there.
+///
 /// It is an actor, so it is safe to call from anywhere. ``state``, ``states`` and ``events`` need no
 /// `await`, so a view can read and subscribe synchronously.
 ///
@@ -75,12 +78,29 @@ public actor CnctChatClient {
   private var reconnectAttempt = 0
   private var socketSendSupported = false
   private var closedByUs = false
+  /// The conversation the visitor ended themselves, by its ``chapter``.
+  private var left: Int?
   private var disposed = false
   /// The start in flight, shared by everything that needs a session at once — a message and a file
   /// picked in the same moment start one conversation, not two.
   private var starting: Task<Void, any Error>?
   /// The `replyId` each unsent message carries, so a retry sends the same choice again.
   private var replyIds: [String: String] = [:]
+  /// Counts conversations, so a send can tell whether another has already begun the next one.
+  private var chapter = 0
+  /// The newest conversation announced as having begun because something was sent to it.
+  private var announced = 0
+  /// The conversation last known to be open, until its end has been announced. A session read back is
+  /// compared with it, so a close nobody here heard is still said, whatever happened to state since.
+  private var open: String?
+  /// Counts the server's own announcements about the conversation, so an answer that took longer to
+  /// arrive can tell it has been overtaken.
+  private var heard = 0
+
+  /// The newest value announced for each field of the conversation, and the count of ``heard`` it came with.
+  private var news: [String: (heard: Int, value: CnctJSON)] = [:]
+  /// Which conversation each file was uploaded to. It can go with a message there and nowhere else.
+  private var uploadedTo: [String: String] = [:]
   /// Per conversation, the newest reply already reported as read — so each is reported once.
   private var reportedRead: [String: String] = [:]
   /// Attachment bytes by id, fetched or sent from this device. A thread is redrawn whenever anything
@@ -188,7 +208,26 @@ public actor CnctChatClient {
       body: .object(body.compacted()),
       headers: tokenHeader()
     )
-    await adoptSession(try json.requireObject())
+    let data = try json.requireObject()
+    // After a closed conversation this is a new one, for the same visitor.
+    let fresh = hasEnded
+    let id = data["conversation"]?["id"]?.stringValue
+    let replaced = Self.differ(open, id)
+    if fresh || id != current.conversation?.id { chapter += 1 }
+    // The old socket was subscribed to the old conversation.
+    if fresh || replaced { teardownSocket(Self.conversationOver) }
+    if fresh {
+      var next = current
+      next.status = .idle
+      next.theyAreTyping = false
+      // The old transcript stays behind. What the server never got comes along: still on its way, or
+      // failed, whose retry is the only way back for the words somebody typed.
+      next.messages = current.messages.filter { $0.pending || $0.failed }
+      next.conversation = nil
+      current = next
+    }
+    await adoptSession(data)
+    if replaced { announceTheNext(after: true) }
     connect()
   }
 
@@ -200,24 +239,84 @@ public actor CnctChatClient {
   /// to its pre-chat screen.
   @discardableResult
   public func resume() async throws -> Bool {
+    guard try await readBack() else { return false }
+    if !hasEnded { connect() }
+    return true
+  }
+
+  /// The session as the server has it, into the state. False when there is none, or its token is dead,
+  /// and forgotten. `connected` is a socket that has just signed in, and so belongs to whatever this
+  /// reads; any other belongs to the conversation that was here before.
+  private func readBack(connected: Bool = false) async throws -> Bool {
     try await loadToken()
     guard token != nil else { return false }
+    let reading = chapter
+    let asked = token
+    let since = heard
+    let over = hasEnded
     do {
       let json = try await transport.get(
         "/api/chat/public/session", query: ["timezone": Self.timeZone], headers: tokenHeader())
-      await adoptSession(try json.requireObject())
-      if current.conversation?.status == .closed {
+      // A new conversation began while this was being read, or the visitor signed in. What it read is
+      // about before.
+      guard reading == chapter, asked == token else { return token != nil }
+      let data = try json.requireObject()
+      let known = open
+      let last = known ?? current.conversation?.id
+      // They wrote from another of their devices, and that began the next one.
+      let replaced = Self.differ(last, data["conversation"]?["id"]?.stringValue)
+      // It closed while this was being read, so an answer that still calls it open is the older word.
+      if hasEnded, !over, !replaced { return true }
+      await adoptSession(replaced ? data : withNews(data, since: since))
+      let closed = current.conversation?.status == .closed
+      if replaced { chapter += 1 }
+      if closed || (replaced && !connected) { teardownSocket(Self.conversationOver) }
+      if closed {
+        closedByUs = true
+        open = nil
+      }
+      if closed || current.status == .ended {
         var next = current
-        next.status = .ended
+        next.status = closed ? .ended : .offline
         patch(next)
-      } else {
-        connect()
+      }
+      // It closed while nobody was connected to hear so. Said now, or an app that acts on `closed`
+      // would leave the customer talking to somebody who has gone.
+      if replaced, !closed {
+        announceTheNext(after: known != nil)
+      } else if closed, known != nil {
+        emit(.closed)
       }
       return true
     } catch let error as CnctError where error.isUnauthenticated {
+      // It is the token that went out with the request that is dead, which may not be the one held now.
+      guard asked == token else { return token != nil }
       await forgetSession()
       return false
     }
+  }
+
+  /// A session read back, with what was announced of its conversation while it was being read.
+  private func withNews(_ data: [String: CnctJSON], since: Int) -> [String: CnctJSON] {
+    guard let conversation = data["conversation"]?.objectValue else { return data }
+    let newer = news.filter { $0.value.heard > since }.mapValues(\.value)
+    var data = data
+    data["conversation"] = .object(conversation.merging(newer) { $1 })
+    return data
+  }
+
+  /// Another conversation has taken the place of the one that was here. `closed` is for one this client
+  /// had not yet said was over.
+  private func announceTheNext(after closed: Bool) {
+    announced = chapter
+    if closed { emit(.closed) }
+    if let conversation = current.conversation { emit(.conversationUpdated(conversation)) }
+  }
+
+  /// Two conversations, as far as their ids say. A server from before they had ids says nothing.
+  private static func differ(_ one: String?, _ other: String?) -> Bool {
+    guard let one, let other, !one.isEmpty, !other.isEmpty else { return false }
+    return one != other
   }
 
   /// Make sure there is a conversation to write in, starting one if there is not.
@@ -294,12 +393,21 @@ public actor CnctChatClient {
   ///   - replyId: The ``CnctChatFlow/Choice/id`` of a flow choice the visitor tapped, with the
   ///     choice's title as `body`. The flow then follows the button exactly rather than reading the
   ///     title as typing.
+  ///   - from: ``CnctChatAuthor/assistant`` marks a line of the app's own assistant, copied in so that
+  ///     the team can read the whole exchange. It counts only on an inbox set up for one.
+  ///
+  /// **After the conversation has closed, a new one is started and the message goes there**, under the
+  /// same `clientKey`. Where the refusal is how this client learns of the close,
+  /// ``CnctChatEvent/closed`` is announced first. A message with files is the exception: they belong
+  /// to the conversation they were uploaded to, so it fails with
+  /// ``CnctErrorCode/conversationClosed`` and they have to be uploaded again.
   @discardableResult
   public func send(
     _ body: String = "",
     attachments: [CnctChatAttachment] = [],
     replyId: String? = nil,
-    clientKey: String? = nil
+    clientKey: String? = nil,
+    from: CnctChatAuthor = .visitor
   ) async throws -> CnctChatMessage {
     try await loadToken()
     guard token != nil else {
@@ -323,7 +431,9 @@ public actor CnctChatClient {
       next.messages[existing].pending = true
       next.messages[existing].failed = false
     } else {
-      next.messages.append(.optimistic(clientKey: key, body: text, attachments: attachments))
+      next.messages.append(
+        .optimistic(
+          clientKey: key, body: text, attachments: attachments, from: from == .assistant ? from : nil))
     }
     patch(next)
 
@@ -331,28 +441,30 @@ public actor CnctChatClient {
     var payload: [String: CnctJSON] = ["body": .string(text), "clientKey": .string(key)]
     if !attachments.isEmpty { payload["attachmentIds"] = .array(attachments.map { .string($0.id) }) }
     if let replyId = replyIds[key] { payload["replyId"] = .string(replyId) }
+    // Said only when it is not the customer: that is what a message without it already means.
+    if from == .assistant { payload["from"] = .string(from.rawValue) }
 
     do {
       let message: CnctChatMessage
-      if socketSendSupported, socket != nil {
-        message = try await sendOverSocket(key, payload)
+      if attachments.isEmpty {
+        let wire = payload
+        message = try await inAnOpenConversation { try await self.post(key, wire) }
       } else {
-        // The fallback, and a real path rather than a formality: it runs against a server that
-        // predates socket sends, and whenever the socket happens to be between connections. Same
-        // endpoint, same idempotency key.
-        let json = try await transport.post("/api/chat/public/messages", body: .object(payload), headers: tokenHeader())
-        message = CnctChatMessage(json: .object(try json.requireObject()))
-        absorb(message)
+        // Files stay with the conversation they were uploaded to, so what carries them cannot move.
+        // Said here where it is known: the server would keep the words and drop the files in silence.
+        let here = current.conversation?.id ?? ""
+        let elsewhere = attachments.contains { !here.isEmpty && uploadedTo[$0.id] ?? here != here }
+        if hasEnded || elsewhere {
+          throw CnctError("These files were uploaded to a conversation that has ended.", code: .conversationClosed)
+        }
+        let wire = payload
+        message = try await noticingTheEnd { try await self.post(key, wire) }
       }
       replyIds[key] = nil
       return message
     } catch let error as CnctError {
       markFailed(key)
-      fail(
-        error.status == 409
-          ? CnctError(error.message, code: .conversationClosed, status: error.status, details: error.details)
-          : error
-      )
+      fail(error)
       throw error
     } catch {
       // A cancelled task, most often — a view that went away mid-send. The words still stay, with a
@@ -360,6 +472,124 @@ public actor CnctChatClient {
       markFailed(key)
       throw error
     }
+  }
+
+  private func post(_ key: String, _ payload: [String: CnctJSON]) async throws -> CnctChatMessage {
+    if socketSendSupported, socket != nil { return try await sendOverSocket(key, payload) }
+    // The fallback, and a real path rather than a formality: it runs against a server that predates
+    // socket sends, and whenever the socket happens to be between connections. Same endpoint, same
+    // idempotency key.
+    let json: CnctJSON
+    do {
+      json = try await transport.post("/api/chat/public/messages", body: .object(payload), headers: tokenHeader())
+    } catch let error as CnctError {
+      throw Self.named(error, [409: .conversationClosed])
+    }
+    let message = CnctChatMessage(json: .object(try json.requireObject()))
+    absorb(message)
+    return message
+  }
+
+  /// Do something to the conversation, in a new one if this one is over — whether that is known
+  /// already or the server's refusal is how it comes out. Once: refused again, it fails.
+  private func inAnOpenConversation<T: Sendable>(_ act: () async throws -> T) async throws -> T {
+    if !hasEnded {
+      do {
+        return try await noticingTheEnd(act)
+      } catch let error as CnctError where error.code.isOver {
+        // On to the next one.
+      }
+    }
+    try await nextConversation()
+    return try await noticingTheEnd(act)
+  }
+
+  /// Do something to the conversation. Where it is refused because the conversation is over, and that
+  /// is the first anybody here has heard of it, `closed` is announced before the refusal is passed on.
+  ///
+  /// Where it was the visitor who ended it, what was on its way fails as undelivered instead: that is
+  /// not a reason to begin another.
+  private func noticingTheEnd<T: Sendable>(_ act: () async throws -> T) async throws -> T {
+    let before = chapter
+    do {
+      return try await act()
+    } catch let error as CnctError where error.code.isOver {
+      if before == chapter, current.conversation != nil, !hasEnded { heardItClosed() }
+      if before == left { throw CnctError("The conversation was ended before that was sent.", code: .offline) }
+      throw error
+    }
+  }
+
+  /// The conversation after the one that has ended. Several messages refused together share one: the
+  /// first to get here starts it, and the rest wait for that or find it begun.
+  private func nextConversation() async throws {
+    try await ensureSession()
+    if announced != chapter, let conversation = current.conversation {
+      announced = chapter
+      emit(.conversationUpdated(conversation))
+    }
+  }
+
+  /// True once this client knows the conversation is over.
+  private var hasEnded: Bool { current.status == .ended || current.conversation?.status == .closed }
+
+  /// **Ask for a person from the team**, where the app's own assistant answers. The chat goes to the
+  /// front of the line, and ``CnctChatConversation/handover`` says whether anybody is online and where
+  /// the customer is in it, kept up to date until somebody takes the chat.
+  ///
+  /// CNCT says nothing to the customer: what they read while they wait is yours. Safe to repeat.
+  /// Starts a conversation where there is none, or where the last one has closed.
+  /// ``CnctErrorCode/handoverUnavailable`` where this inbox does not take one, or the server is older
+  /// than the call.
+  ///
+  /// - Parameters:
+  ///   - reason: A line for whoever takes it.
+  ///   - phone: Shown to them as given and unchecked, and not matched to anybody's history.
+  @discardableResult
+  public func handOver(reason: String? = nil, phone: String? = nil) async throws -> CnctChatConversation {
+    try await loadToken()
+    if token == nil || current.conversation == nil { try await ensureSession() }
+    let body: [String: CnctJSON?] = [
+      "reason": Self.said(reason).map { .string($0) },
+      "phone": Self.said(phone).map { .string($0) },
+    ]
+    let wire = CnctJSON.object(body.compacted())
+    var asked = (chapter: chapter, heard: heard)
+    let json = try await inAnOpenConversation {
+      asked = (self.chapter, self.heard)
+      do {
+        return try await self.transport.post(
+          "/api/chat/public/handover", body: wire, headers: self.tokenHeader())
+      } catch let error as CnctError {
+        throw Self.named(error, [404: .handoverUnavailable, 409: .conversationClosed])
+      }
+    }
+    guard let raw = json["conversation"], raw.objectValue != nil else {
+      throw CnctError("The server answered a hand-over without the conversation.", code: .badResponse)
+    }
+    let conversation = current.conversation?.patched(with: raw) ?? CnctChatConversation(json: raw)
+    // The socket is often quicker than this answer. Somebody may have taken the chat by now, or closed
+    // it, and what was announced since is the newer word.
+    let overtaken = asked.heard != heard && current.conversation?.withPerson == true
+    if asked.chapter != chapter || hasEnded || overtaken { return current.conversation ?? conversation }
+    var next = current
+    next.conversation = conversation
+    patch(next)
+    let settled = current.conversation ?? conversation
+    emit(.conversationUpdated(settled))
+    return settled
+  }
+
+  private static func said(_ text: String?) -> String? {
+    let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed?.isEmpty == false ? trimmed : nil
+  }
+
+  /// A refusal named for what its status means at this endpoint, unless the server named it itself.
+  private static func named(_ error: CnctError, _ codes: [Int: CnctErrorCode]) -> CnctError {
+    guard let status = error.status, let code = codes[status], error.details?["code"]?.stringValue == nil
+    else { return error }
+    return CnctError(error.message, code: code, status: status, details: error.details)
   }
 
   /// Answer a flow's question by tapping one of its choices: the choice's title goes as the
@@ -376,7 +606,8 @@ public actor CnctChatClient {
     guard let message = current.messages.first(where: { $0.clientKey == clientKey }) else {
       throw CnctError("No message with that key.", code: .notFound)
     }
-    return try await send(message.body, attachments: message.attachments, clientKey: clientKey)
+    return try await send(
+      message.body, attachments: message.attachments, clientKey: clientKey, from: message.from ?? .visitor)
   }
 
   /// Tell the other side somebody is typing. Throttled to one frame every three seconds here, and
@@ -393,9 +624,18 @@ public actor CnctChatClient {
   public func end() async throws {
     try await loadToken()
     guard token != nil else { return }
-    _ = try await transport.post("/api/chat/public/close", headers: tokenHeader())
+    let before = chapter
+    left = before
+    do {
+      _ = try await transport.post("/api/chat/public/close", headers: tokenHeader())
+    } catch {
+      if left == before { left = nil }
+      throw error
+    }
+    // `chat.closed` gets here before the answer does, and the next conversation may have begun on it.
+    guard before == chapter else { return }
     closedByUs = true
-    closeConversation()
+    if current.status != .ended { closeConversation() }
     teardownSocket()
     await refreshConversation()
   }
@@ -568,6 +808,8 @@ public actor CnctChatClient {
   /// as ``CnctErrorCode/attachmentsDisabled`` (the inbox or the deployment takes no files),
   /// ``CnctErrorCode/conversationClosed``, ``CnctErrorCode/tooLarge`` and
   /// ``CnctErrorCode/unsupportedType``, with the server's sentence as the message.
+  ///
+  /// After a conversation that has closed, a new one is started for it.
   public func upload(_ file: CnctUploadFile, progress: (@Sendable (Double) -> Void)? = nil) async throws
     -> CnctChatAttachment
   {
@@ -579,25 +821,29 @@ public actor CnctChatClient {
     // would notice.
     let prepared = await Task.detached(priority: .userInitiated) { CnctChatAttachments.prepare(file) }.value
     try CnctChatAttachments.check(prepared)
+    if hasEnded { try await nextConversation() }
+    let conversationId = current.conversation?.id
     let multipart = CnctMultipart(field: "file", file: prepared)
     progress?(0)
-    let json: CnctJSON
-    do {
-      json = try await transport.upload(
-        "/api/chat/public/attachments",
-        body: multipart.body,
-        contentType: multipart.contentType,
-        headers: tokenHeader(),
-        progress: progress
-      )
-    } catch let error as CnctError {
-      throw Self.uploadRefusal(error)
+    let json = try await noticingTheEnd {
+      do {
+        return try await self.transport.upload(
+          "/api/chat/public/attachments",
+          body: multipart.body,
+          contentType: multipart.contentType,
+          headers: self.tokenHeader(),
+          progress: progress
+        )
+      } catch let error as CnctError {
+        throw Self.uploadRefusal(error)
+      }
     }
     guard let raw = json["attachment"], let id = raw["id"]?.stringValue, !id.isEmpty else {
       throw CnctError("The server took the file without saying what it stored.", code: .badResponse)
     }
     // The server's copy, when it comes back on the message, is drawn from the bytes on this device.
     remember(prepared.data, for: id)
+    if let conversationId, !conversationId.isEmpty { uploadedTo[id] = conversationId }
     return CnctChatAttachment(json: raw)
   }
 
@@ -732,6 +978,11 @@ public actor CnctChatClient {
       let waiting = id.flatMap { awaiting.removeValue(forKey: $0) } ?? []
       if let id {
         awaitingTimers.removeValue(forKey: id)?.cancel()
+        if !waiting.isEmpty, error.code.isOver {
+          // Not a failure yet: the send that is waiting takes it to a new conversation.
+          for continuation in waiting { continuation.resume(throwing: error) }
+          return
+        }
         // Leave the optimistic bubble in place but mark it, so a UI can offer a retry rather than
         // making the words the person typed disappear.
         markFailed(id)
@@ -793,15 +1044,14 @@ public actor CnctChatClient {
       var next = current
       next.conversation = conversation
       patch(next)
-      emit(.conversationUpdated(conversation))
+      heard += 1
+      for (field, value) in change.objectValue ?? [:] { news[field] = (heard, value) }
+      emit(.conversationUpdated(current.conversation ?? conversation))
+      // The platform says it this way first, and `chat.closed` straight after.
+      if conversation.status == .closed { heardItClosed() }
 
     case "chat.closed":
-      closedByUs = true
-      closeConversation()
-      emit(.closed)
-      teardownSocket()
-      // The server's view of it — above all whether it can be rated — a moment later.
-      Task { [weak self] in await self?.refreshConversation() }
+      heardItClosed()
 
     default:
       // An unknown frame is a newer server talking, not an error. Ignored on purpose.
@@ -812,7 +1062,7 @@ public actor CnctChatClient {
   /// Refetch, then say so — unless the refetch found the token dead, or the socket went while it
   /// ran, in which case there is no longer a connection to announce.
   private func reloadAfterConnecting(_ generation: Int) async {
-    _ = try? await resume()
+    _ = try? await readBack(connected: true)
     if generation == socketGeneration, socket != nil { emit(.connected) }
   }
 
@@ -831,14 +1081,8 @@ public actor CnctChatClient {
     socketSendSupported = false
     failAllAwaiting(CnctError("The connection dropped before that was sent.", code: .offline))
 
-    // 1008 is what the server closes with when the token did not resolve. Reconnecting would loop
-    // against a credential that will never work, so this is the one close that ends things rather
-    // than backing off.
     if code == 1008 {
-      Task { [weak self] in
-        await self?.forgetSession()
-        await self?.emit(.unauthenticated)
-      }
+      Task { [weak self] in await self?.afterRefusal() }
       return
     }
     if current.status != .ended {
@@ -848,6 +1092,24 @@ public actor CnctChatClient {
     }
     emit(.disconnected)
     scheduleReconnect()
+  }
+
+  /// **1008 is the server refusing the handshake, and it does that for two reasons**: the token is
+  /// dead, or the conversation closed while nobody was connected. Only reading the session back tells
+  /// them apart. A dead token is forgotten, a close is announced, and anything else is tried again after
+  /// a pause rather than at once, because whatever refused this one may refuse the next.
+  private func afterRefusal() async {
+    if current.status != .ended {
+      var next = current
+      next.status = .offline
+      patch(next)
+    }
+    do {
+      guard try await readBack() else { return emit(.unauthenticated) }
+    } catch {
+      // Could not ask. The next attempt will.
+    }
+    if socket == nil, !hasEnded { scheduleReconnect() }
   }
 
   private func scheduleReconnect() {
@@ -886,13 +1148,16 @@ public actor CnctChatClient {
     keepAliveTask = nil
   }
 
-  private func teardownSocket() {
+  private static let conversationOver = CnctError("This conversation has ended.", code: .conversationClosed)
+
+  /// `reason` is what a send still waiting on this socket fails with.
+  private func teardownSocket(_ reason: CnctError = CnctError("Disconnected.", code: .offline)) {
     reconnectTask?.cancel()
     reconnectTask = nil
     typingClearTask?.cancel()
     typingClearTask = nil
     stopKeepAlive()
-    failAllAwaiting(CnctError("Disconnected.", code: .offline))
+    failAllAwaiting(reason)
     readerTask?.cancel()
     readerTask = nil
     socketGeneration += 1
@@ -1009,6 +1274,17 @@ public actor CnctChatClient {
     }
   }
 
+  /// It closed, and a frame said so, or something said to it was refused. What was still in flight went
+  /// to a conversation that is over, which is what its sender needs to hear to send it to the next one.
+  private func heardItClosed() {
+    closedByUs = true
+    closeConversation()
+    emit(.closed)
+    teardownSocket(Self.conversationOver)
+    // The server's view of it — above all whether it can be rated — a moment later.
+    Task { [weak self] in await self?.refreshConversation() }
+  }
+
   /// The conversation is over: say so in state now, before the server has been asked anything.
   private func closeConversation() {
     var next = current
@@ -1018,6 +1294,7 @@ public actor CnctChatClient {
       conversation.closedAt = conversation.closedAt ?? Date()
       next.conversation = conversation
     }
+    open = nil
     patch(next)
   }
 
@@ -1075,6 +1352,7 @@ public actor CnctChatClient {
 
   private func forgetSession() async {
     reportedRead = [:]
+    open = nil
     token = nil
     tokenLoaded = true
     teardownSocket()
@@ -1111,7 +1389,9 @@ public actor CnctChatClient {
 
   private func patch(_ next: CnctChatState) {
     current = next
-    stateBroadcast.yield(next)
+    current.conversation?.settle()
+    if !hasEnded, let conversation = current.conversation { open = conversation.id }
+    stateBroadcast.yield(current)
   }
 
   private func fail(_ error: CnctError) {
@@ -1137,6 +1417,12 @@ public actor CnctChatClient {
     let noise = String((0..<10).map { _ in alphabet.randomElement()! })
     return "k\(stamp)\(noise)"
   }
+}
+
+extension CnctErrorCode {
+  /// The conversation being written to is not the visitor's any more: it closed, or a newer one has
+  /// taken its place on another of their devices.
+  fileprivate var isOver: Bool { self == .conversationClosed || self == .conversationChanged }
 }
 
 // MARK: - Printing without the session token

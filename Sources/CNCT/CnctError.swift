@@ -9,7 +9,7 @@ import Foundation
 ///
 /// ```swift
 /// do { try await chat.send("Hello") }
-/// catch let error as CnctError where error.code == .conversationClosed { startAgain() }
+/// catch let error as CnctError where error.code == .rateLimited { slowDown() }
 /// ```
 public struct CnctError: Error, Sendable, Hashable {
   /// For a human. Never parse this — branch on ``code``.
@@ -77,8 +77,12 @@ public struct CnctErrorCode: RawRepresentable, Hashable, Sendable, ExpressibleBy
   public static let rateLimited: CnctErrorCode = "rate_limited"
   /// The message body was over the four-thousand-character limit.
   public static let tooLarge: CnctErrorCode = "too_large"
-  /// The conversation has ended. Start a new one; it cannot be reopened from this side.
+  /// The conversation has ended, and cannot be reopened from this side. `send` and `handOver` start a
+  /// new one by themselves, so this is left for a message carrying files.
   public static let conversationClosed: CnctErrorCode = "conversation_closed"
+  /// This chat cannot be handed to a person from the app. The inbox is not set up for it, or the
+  /// server is older than the call.
+  public static let handoverUnavailable: CnctErrorCode = "handover_unavailable"
   /// The request collided with something that already exists or has already moved on — a slot
   /// somebody else took, say. Never a reason to retry unchanged.
   public static let conflict: CnctErrorCode = "conflict"

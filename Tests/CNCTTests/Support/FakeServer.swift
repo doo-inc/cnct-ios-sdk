@@ -22,6 +22,7 @@ final class FakeServer: @unchecked Sendable {
   private let lock = NSLock()
   private var handler: Handler
   private var seen: [Request] = []
+  private var held: (which: @Sendable (Request) -> Bool, until: DispatchSemaphore)?
 
   init(_ handler: @escaping Handler) {
     host = "s\(UUID().uuidString.lowercased()).cnct.test"
@@ -39,6 +40,22 @@ final class FakeServer: @unchecked Sendable {
 
   /// The paths requested, in order.
   var paths: [String] { requests.map(\.url.path) }
+
+  /// Keep back the answers to some requests until the closure this returns is called. The server
+  /// decides what it answers as the request arrives; only the answer is late.
+  func hold(_ which: @escaping @Sendable (Request) -> Bool) -> @Sendable () -> Void {
+    let until = DispatchSemaphore(value: 0)
+    lock.lock()
+    held = (which, until)
+    lock.unlock()
+    return { until.signal() }
+  }
+
+  fileprivate func gate(for request: Request) -> DispatchSemaphore? {
+    lock.lock()
+    defer { lock.unlock() }
+    return held.flatMap { $0.which(request) ? $0.until : nil }
+  }
 
   func clearRequests() {
     lock.lock()
@@ -104,15 +121,26 @@ final class RoutedProtocol: URLProtocol, @unchecked Sendable {
     do {
       guard let server = Self.server(for: request.url?.host) else { throw URLError(.cannotFindHost) }
       let (status, data) = try server.handle(seen)
-      let response = HTTPURLResponse(
-        url: request.url!, statusCode: status, httpVersion: nil,
-        headerFields: ["content-type": "application/json"])!
-      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-      client?.urlProtocol(self, didLoad: data)
-      client?.urlProtocolDidFinishLoading(self)
+      if let gate = server.gate(for: seen) {
+        DispatchQueue.global().async {
+          gate.wait()
+          self.answer(status, data)
+        }
+      } else {
+        answer(status, data)
+      }
     } catch {
       client?.urlProtocol(self, didFailWithError: error)
     }
+  }
+
+  private func answer(_ status: Int, _ data: Data) {
+    let response = HTTPURLResponse(
+      url: request.url!, statusCode: status, httpVersion: nil,
+      headerFields: ["content-type": "application/json"])!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
   }
 
   private static func drain(_ stream: InputStream) -> Data {

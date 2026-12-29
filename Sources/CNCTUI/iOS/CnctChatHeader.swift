@@ -95,7 +95,9 @@
         return format.ended(conversation.closedAt ?? conversation.startedAt, words: words)
       }
       if model.state.status == .offline { return words("connecting") }
-      if model.state.conversation?.withPerson == true { return words("withPerson") }
+      if let conversation = model.state.conversation, conversation.withPerson, conversation.handover?.waiting != true {
+        return words("withPerson")
+      }
       return format.availability(model.inbox?.availabilityLine ?? .replyUnknown, words: words)
     }
 

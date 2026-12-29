@@ -60,6 +60,21 @@ struct ThreadRowsTests {
     #expect(groups(rows(state)).map { $0.messages.map(\.id) } == [["1", "2"], ["3"], ["4", "5"]])
   }
 
+  @Test("a line the app sent for its own assistant is drawn on the team's side")
+  func appsAssistant() {
+    func said(_ id: String, _ body: String, from: CnctChatAuthor? = nil) -> CnctChatMessage {
+      CnctChatMessage(
+        id: id, speaker: .caller, type: .text, rawType: "TEXT", body: body, createdAt: Date(), from: from)
+    }
+    let runs = groups(
+      rows(
+        CnctChatState(
+          status: .live,
+          messages: [said("1", "Why did my bill go up?"), said("2", "You added roaming on the 3rd.", from: .assistant)])))
+    #expect(runs.map(\.mine) == [true, false])
+    #expect(runs.map(\.speaker) == [.caller, .ai])
+  }
+
   @Test("a new conversation opens with the greeting before anything is sent")
   func greeting() {
     let state = CnctChatState(inbox: CnctChatInbox(business: "Demo", inbox: "App", isActive: true, greeting: "Hello.", requirePhone: false))
