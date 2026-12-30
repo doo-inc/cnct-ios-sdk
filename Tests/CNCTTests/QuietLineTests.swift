@@ -209,6 +209,37 @@ struct QuietLineTests {
     await chat.dispose()
   }
 
+  @Test("may take as long as it likes to sign in where the app set no limit", arguments: [0, .infinity])
+  func noLimit(limit: TimeInterval) async throws {
+    let chat = client(inbox) { $0.connectTimeout = limit }
+    _ = try await live(chat)
+    #expect(lines.count == 1)
+    await chat.dispose()
+  }
+
+  @Test("is let go of while requests are being made, and every one is answered")
+  func requestsMeanwhile() async throws {
+    let transport = inbox.server.transport()
+    let done = Locked(false)
+    let renewing = Task.detached { while !done.get { transport.connectAfresh() } }
+    let answered = await withTaskGroup(of: Bool.self) { group in
+      for _ in 0..<8 {
+        group.addTask {
+          for _ in 0..<60 {
+            do { _ = try await transport.get("/api/chat/public/nowhere") } catch let error as CnctError {
+              if error.status == nil { return false }
+            } catch { return false }
+          }
+          return true
+        }
+      }
+      return await group.allSatisfy { $0 }
+    }
+    done.set(true)
+    await renewing.value
+    #expect(answered)
+  }
+
   @Test("is not asked anything after disconnect")
   func afterDisconnect() async throws {
     let chat = client(inbox, pingEvery: 0.1, answerWithin: 0.2)

@@ -13,7 +13,6 @@ import Foundation
 public final class CnctTransport: Sendable {
   public let config: CnctConfig
   private let sessions: Sessions
-  private var session: URLSession { sessions.current }
 
   /// `session` defaults to `URLSession.shared`. Pass your own for a custom configuration — or, in a
   /// test, one whose `protocolClasses` answers without a network.
@@ -164,12 +163,12 @@ public final class CnctTransport: Sendable {
             var request = request
             request.httpBody = body
           #endif
-          task = session.uploadTask(with: request, from: body, completionHandler: finished)
+          task = sessions.task { $0.uploadTask(with: request, from: body, completionHandler: finished) }
           // A delegate of the task's own, so progress reaches this upload and nothing else — the
           // session may be `URLSession.shared`, which has no delegate to ask.
           if let progress { task.delegate = UploadProgress(progress) }
         } else {
-          task = session.dataTask(with: request, completionHandler: finished)
+          task = sessions.task { $0.dataTask(with: request, completionHandler: finished) }
         }
         box.set(task)
         task.resume()
@@ -271,10 +270,12 @@ private final class Sessions: @unchecked Sendable {
   /// A session keeps its delegate until it is told there is nothing more to come.
   deinit { copy?.finishTasksAndInvalidate() }
 
-  var current: URLSession {
+  /// A task on the session of the moment. Made under the lock, because Foundation ends the whole app
+  /// over a task made on a session that `renew` has just let go of.
+  func task(_ make: (URLSession) -> URLSessionTask) -> URLSessionTask {
     lock.lock()
     defer { lock.unlock() }
-    return copy ?? given
+    return make(copy ?? given)
   }
 
   /// The delegate comes along, because it is where an app checks certificates. What is under way on the

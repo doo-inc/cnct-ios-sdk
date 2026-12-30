@@ -928,7 +928,8 @@ public actor CnctChatClient {
     say(["type": "auth", "token": .string(token)])
     startKeepAlive()
     heardAt = patience.now()
-    expectAnswer(within: config.connectTimeout)
+    // Requests take zero and an endless one for no limit. The first ping has a deadline of its own.
+    if config.connectTimeout > 0, config.connectTimeout < 86_400 { expectAnswer(within: config.connectTimeout) }
   }
 
   /// Close the socket and stop reconnecting. The session survives — ``resume()`` picks it up again.
