@@ -435,7 +435,8 @@ struct ChatClientTests {
     transcript.set(transcript.get + [messageJson(id: "msg_2", speaker: "OPERATOR", body: "Are you still there?")])
 
     #expect(await eventually { sockets.sockets.count == 2 })
-    #expect(sockets.last.frames.first == ["type": "auth", "token": "visitor-token-1"])
+    // The socket is there a moment before the client has written to it.
+    #expect(await eventually { sockets.last.frames.first == ["type": "auth", "token": "visitor-token-1"] })
     sockets.last.push(["type": "authenticated", "accepts": ["ping", "typing", "send"]])
 
     #expect(await eventually { log.count { $0 == .connected } == 2 })
