@@ -4,7 +4,7 @@ The official CNCT SDK for iOS and Swift: a ready-made chat screen you can brand,
 client underneath it — live chat, bookings and tickets against a CNCT workspace, using the
 credentials CNCT issues you.
 
-> **1.1.0.** Released together with the [web](https://github.com/doo-inc/cnct-web-sdk) and
+> **1.1.1.** Released together with the [web](https://github.com/doo-inc/cnct-web-sdk) and
 > [Android](https://github.com/doo-inc/cnct-android-sdk) SDKs, from one spec
 > ([`docs/chat-ui/SPEC.md`](docs/chat-ui/SPEC.md)): the same option names, theme tokens and words on
 > every platform.
@@ -31,7 +31,7 @@ add **CNCTUI** for the screen (it brings `CNCT` with it) or **CNCT** alone for t
 In `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/doo-inc/cnct-ios-sdk.git", exact: "1.1.0")
+.package(url: "https://github.com/doo-inc/cnct-ios-sdk.git", exact: "1.1.1")
 ```
 
 ```swift

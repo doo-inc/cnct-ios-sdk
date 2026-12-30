@@ -12,14 +12,18 @@ import Foundation
 /// right about one of them.
 public final class CnctTransport: Sendable {
   public let config: CnctConfig
-  private let session: URLSession
+  private let sessions: Sessions
 
   /// `session` defaults to `URLSession.shared`. Pass your own for a custom configuration — or, in a
   /// test, one whose `protocolClasses` answers without a network.
   public init(config: CnctConfig, session: URLSession = .shared) {
     self.config = config
-    self.session = session
+    self.sessions = Sessions(session)
   }
+
+  /// Leave the connections kept from earlier requests behind. One of this app's has died without a word,
+  /// so the rest may have as well, and the next request on one of those would only time out.
+  func connectAfresh() { sessions.renew() }
 
   public func get(_ path: String, query: [String: Any?] = [:], headers: [String: String] = [:]) async throws
     -> CnctJSON
@@ -159,12 +163,12 @@ public final class CnctTransport: Sendable {
             var request = request
             request.httpBody = body
           #endif
-          task = session.uploadTask(with: request, from: body, completionHandler: finished)
+          task = sessions.task { $0.uploadTask(with: request, from: body, completionHandler: finished) }
           // A delegate of the task's own, so progress reaches this upload and nothing else — the
           // session may be `URLSession.shared`, which has no delegate to ask.
           if let progress { task.delegate = UploadProgress(progress) }
         } else {
-          task = session.dataTask(with: request, completionHandler: finished)
+          task = sessions.task { $0.dataTask(with: request, completionHandler: finished) }
         }
         box.set(task)
         task.resume()
@@ -251,6 +255,39 @@ private final class TaskBox: @unchecked Sendable {
     defer { lock.unlock() }
     cancelled = true
     task?.cancel()
+  }
+}
+
+/// The session requests go out on: the one this was given, then copies of it. A connection belongs to
+/// its session, and there is no other way to be rid of one. `flush` promises it, and leaves them.
+private final class Sessions: @unchecked Sendable {
+  private let lock = NSLock()
+  private let given: URLSession
+  private var copy: URLSession?
+
+  init(_ given: URLSession) { self.given = given }
+
+  /// A session keeps its delegate until it is told there is nothing more to come.
+  deinit { copy?.finishTasksAndInvalidate() }
+
+  /// A task on the session of the moment. Made under the lock, because Foundation ends the whole app
+  /// over a task made on a session that `renew` has just let go of.
+  func task(_ make: (URLSession) -> URLSessionTask) -> URLSessionTask {
+    lock.lock()
+    defer { lock.unlock() }
+    return make(copy ?? given)
+  }
+
+  /// The delegate comes along, because it is where an app checks certificates. What is under way on the
+  /// session before is left to finish.
+  func renew() {
+    let next = URLSession(
+      configuration: given.configuration, delegate: given.delegate, delegateQueue: given.delegateQueue)
+    lock.lock()
+    let before = copy
+    copy = next
+    lock.unlock()
+    before?.finishTasksAndInvalidate()
   }
 }
 

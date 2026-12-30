@@ -62,6 +62,8 @@ public actor CnctChatClient {
   /// first attempt is still in flight; one ack answers both.
   private var awaiting: [String: [CheckedContinuation<CnctChatMessage, any Error>]] = [:]
   private var awaitingTimers: [String: Task<Void, Never>] = [:]
+  /// What they sent, in order, for a socket that has to be sent it again.
+  private var awaitingFrames: [(id: String, frame: CnctJSON)] = []
 
   private var current = CnctChatState()
   private var token: String?
@@ -73,6 +75,13 @@ public actor CnctChatClient {
   private var readerTask: Task<Void, Never>?
   private var reconnectTask: Task<Void, Never>?
   private var keepAliveTask: Task<Void, Never>?
+  /// Runs while the server owes this socket an answer: to the handshake, or to a ping.
+  private var answerTask: Task<Void, Never>?
+  /// From a socket that took sends going quiet to the next one signing in. What is sent waits for it.
+  private var replacing = false
+  /// When this socket last said anything, or was opened.
+  private var heardAt = Date.distantPast
+  private let patience: CnctPatience
   private var typingClearTask: Task<Void, Never>?
   private var lastTypingSentAt: Date?
   private var reconnectAttempt = 0
@@ -126,6 +135,21 @@ public actor CnctChatClient {
     transport: CnctTransport? = nil,
     socketFactory: CnctSocketFactory? = nil
   ) {
+    self.init(
+      config: config, credentials: credentials, tokenStore: tokenStore, storageKey: storageKey,
+      transport: transport, socketFactory: socketFactory, patience: CnctPatience())
+  }
+
+  init(
+    config: CnctConfig,
+    credentials: CnctChatPublicKey,
+    tokenStore: (any CnctTokenStore)? = nil,
+    storageKey: String? = nil,
+    transport: CnctTransport? = nil,
+    socketFactory: CnctSocketFactory? = nil,
+    patience: CnctPatience
+  ) {
+    self.patience = patience
     self.config = config
     self.publicKey = credentials.publicKey
     self.redacted = credentials.redacted
@@ -139,6 +163,7 @@ public actor CnctChatClient {
     readerTask?.cancel()
     reconnectTask?.cancel()
     keepAliveTask?.cancel()
+    answerTask?.cancel()
     typingClearTask?.cancel()
     for timer in awaitingTimers.values { timer.cancel() }
     socket?.close(code: 1000, reason: "Client closed")
@@ -239,6 +264,8 @@ public actor CnctChatClient {
   /// to its pre-chat screen.
   @discardableResult
   public func resume() async throws -> Bool {
+    // First, because the read may go over a connection that died with the socket, and wait on it.
+    doubtTheLine()
     guard try await readBack() else { return false }
     if !hasEnded { connect() }
     return true
@@ -475,7 +502,7 @@ public actor CnctChatClient {
   }
 
   private func post(_ key: String, _ payload: [String: CnctJSON]) async throws -> CnctChatMessage {
-    if socketSendSupported, socket != nil { return try await sendOverSocket(key, payload) }
+    if replacing || (socketSendSupported && socket != nil) { return try await sendOverSocket(key, payload) }
     // The fallback, and a real path rather than a formality: it runs against a server that predates
     // socket sends, and whenever the socket happens to be between connections. Same endpoint, same
     // idempotency key.
@@ -879,6 +906,7 @@ public actor CnctChatClient {
       opened = try socketFactory(socketRequest())
     } catch {
       config.logger?(.warning, "Could not open the chat socket", error)
+      failAllAwaiting(Self.notSent)
       scheduleReconnect()
       return
     }
@@ -899,6 +927,9 @@ public actor CnctChatClient {
     // out the moment the socket exists rather than after any await.
     say(["type": "auth", "token": .string(token)])
     startKeepAlive()
+    heardAt = patience.now()
+    // Requests take zero and an endless one for no limit. The first ping has a deadline of its own.
+    if config.connectTimeout > 0, config.connectTimeout < 86_400 { expectAnswer(within: config.connectTimeout) }
   }
 
   /// Close the socket and stop reconnecting. The session survives — ``resume()`` picks it up again.
@@ -926,7 +957,9 @@ public actor CnctChatClient {
   private func receive(_ event: CnctSocketEvent, generation: Int) {
     guard generation == socketGeneration, socket != nil else { return }
     switch event {
-    case .message(let text): handleFrame(text)
+    case .message(let text):
+      heardFromTheServer()
+      handleFrame(text)
     case .closed(let code): handleSocketClosed(code)
     }
   }
@@ -950,7 +983,14 @@ public actor CnctChatClient {
       // anything said while the socket was down is missing and there is no way to know how much.
       // Refetching is the only answer that cannot be subtly wrong.
       let generation = socketGeneration
-      Task { [weak self] in await self?.reloadAfterConnecting(generation) }
+      Task { [weak self] in
+        var attempt = 0
+        while let wait = await self?.reloadAfterConnecting(generation, attempt: attempt) {
+          try? await Task.sleep(nanoseconds: wait)
+          attempt += 1
+        }
+      }
+      sendWhatWaited()
 
     case "pong":
       return
@@ -1064,9 +1104,15 @@ public actor CnctChatClient {
 
   /// Refetch, then say so — unless the refetch found the token dead, or the socket went while it
   /// ran, in which case there is no longer a connection to announce.
-  private func reloadAfterConnecting(_ generation: Int) async {
-    _ = try? await readBack(connected: true)
-    if generation == socketGeneration, socket != nil { emit(.connected) }
+  /// Answers how long to wait before another attempt, and nil once it has worked or this socket is no
+  /// longer the one in use. What killed the last socket may have killed the connections HTTP keeps as
+  /// well, and the first request on one of those only times out.
+  private func reloadAfterConnecting(_ generation: Int, attempt: Int) async -> UInt64? {
+    guard generation == socketGeneration, socket != nil else { return nil }
+    let read = try? await readBack(connected: true)
+    guard generation == socketGeneration, socket != nil else { return nil }
+    if attempt == 0 { emit(.connected) }
+    return read == nil ? Self.pause(attempt) : nil
   }
 
   private func clearTheirTyping() {
@@ -1077,17 +1123,24 @@ public actor CnctChatClient {
   }
 
   private func handleSocketClosed(_ code: Int?) {
+    forgetSocket()
+    failAllAwaiting(Self.notSent)
+    if code == 1008 {
+      Task { [weak self] in await self?.afterRefusal() }
+      return
+    }
+    lineLost()
+  }
+
+  private func forgetSocket() {
     stopKeepAlive()
     readerTask = nil
     socket = nil
     socketGeneration += 1
     socketSendSupported = false
-    failAllAwaiting(CnctError("The connection dropped before that was sent.", code: .offline))
+  }
 
-    if code == 1008 {
-      Task { [weak self] in await self?.afterRefusal() }
-      return
-    }
+  private func lineLost() {
     if current.status != .ended {
       var next = current
       next.status = .offline
@@ -1117,16 +1170,20 @@ public actor CnctChatClient {
 
   private func scheduleReconnect() {
     guard !closedByUs, !disposed, reconnectTask == nil else { return }
-    // Exponential with a ceiling and jitter — a thousand phones recovering from the same blip
-    // should not all arrive in the same millisecond.
-    let base = min(30_000, 500 << min(reconnectAttempt, 16))
-    let wait = Double(base) * (0.7 + Double.random(in: 0..<0.6))
+    let wait = Self.pause(reconnectAttempt)
     reconnectAttempt += 1
     reconnectTask = Task { [weak self] in
-      try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000))
+      try? await Task.sleep(nanoseconds: wait)
       guard !Task.isCancelled else { return }
       await self?.reconnectNow()
     }
+  }
+
+  /// Before another attempt, in nanoseconds: exponential with a ceiling and jitter. A thousand phones
+  /// recovering from the same blip should not all arrive in the same millisecond.
+  private static func pause(_ attempt: Int) -> UInt64 {
+    let base = min(30_000, 500 << min(attempt, 16))
+    return UInt64(Double(base) * (0.7 + Double.random(in: 0..<0.6)) * 1_000_000)
   }
 
   private func reconnectNow() {
@@ -1136,12 +1193,13 @@ public actor CnctChatClient {
 
   private func startKeepAlive() {
     stopKeepAlive()
+    let pause = UInt64(patience.pingEvery * 1_000_000_000)
     // Quiet connections get closed by proxies long before they get closed by anybody's intent.
     keepAliveTask = Task { [weak self] in
       while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: 25_000_000_000)
+        try? await Task.sleep(nanoseconds: pause)
         guard !Task.isCancelled, let self else { return }
-        await self.say(["type": "ping"])
+        await self.ping()
       }
     }
   }
@@ -1149,8 +1207,72 @@ public actor CnctChatClient {
   private func stopKeepAlive() {
     keepAliveTask?.cancel()
     keepAliveTask = nil
+    answerTask?.cancel()
+    answerTask = nil
   }
 
+  /// **A connection can die without either end being told**: a phone changes networks, or sleeps past
+  /// what the carrier keeps open. The socket goes on calling itself open, whatever is sent on it is
+  /// lost, and nothing arrives. So the server owes an answer to the handshake and to every ping, and a
+  /// socket that does not give one in time is let go of and replaced.
+  private func expectAnswer(within seconds: TimeInterval) {
+    answerTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+      await self?.noAnswerCame()
+    }
+  }
+
+  private func noAnswerCame() {
+    // Asked here, where nothing can answer in between.
+    guard !Task.isCancelled else { return }
+    lineWentQuiet()
+  }
+
+  private func heardFromTheServer() {
+    heardAt = patience.now()
+    answerTask?.cancel()
+    answerTask = nil
+  }
+
+  /// Asks for a sign of life, unless one is owed already: the earlier question keeps its deadline.
+  private func ping() {
+    guard socket != nil, answerTask == nil else { return }
+    say(["type": "ping"])
+    expectAnswer(within: patience.answerWithin)
+  }
+
+  /// What was being sent on it is sent again on the next one, under the same `clientKey`, rather than
+  /// failed: a retry would go over HTTP, on a connection that may well have died with this one. Not where
+  /// it never signed in. Some networks swallow every socket, and HTTP is what works there.
+  private func lineWentQuiet() {
+    guard let quiet = socket else { return }
+    config.logger?(.warning, "The chat socket stopped answering; opening another", nil)
+    let tookSends = socketSendSupported
+    readerTask?.cancel()
+    forgetSocket()
+    if tookSends { replacing = true } else { failAllAwaiting(Self.notSent) }
+    quiet.close(code: 1000, reason: "Stopped answering")
+    transport.connectAfresh()
+    lineLost()
+  }
+
+  /// What a socket that went quiet never answered, and what was sent until this one signed in.
+  private func sendWhatWaited() {
+    replacing = false
+    awaitingFrames.removeAll { awaiting[$0.id] == nil }
+    guard !awaitingFrames.isEmpty else { return }
+    for waiting in awaitingFrames { say(waiting.frame) }
+    ping()
+  }
+
+  /// **Back from the background**, where no timer runs. A socket not heard from for longer than a ping
+  /// and its answer take is replaced at once; one that spoke more recently is asked.
+  private func doubtTheLine() {
+    let quietFor = patience.now().timeIntervalSince(heardAt)
+    if quietFor > patience.pingEvery + patience.answerWithin { lineWentQuiet() } else { ping() }
+  }
+
+  private static let notSent = CnctError("The connection dropped before that was sent.", code: .offline)
   private static let conversationOver = CnctError("This conversation has ended.", code: .conversationClosed)
 
   /// `reason` is what a send still waiting on this socket fails with.
@@ -1183,7 +1305,12 @@ public actor CnctChatClient {
       var frame = payload
       frame["type"] = "send"
       frame["id"] = .string(key)
+      awaitingFrames.removeAll { awaiting[$0.id] == nil || $0.id == key }
+      awaitingFrames.append((key, .object(frame)))
+      if replacing { return }
       say(.object(frame))
+      // Answered at once by a server that is only slow to store it, so a dead line is told from that.
+      ping()
     }
   }
 
@@ -1207,6 +1334,8 @@ public actor CnctChatClient {
   }
 
   private func failAllAwaiting(_ error: CnctError) {
+    replacing = false
+    awaitingFrames = []
     for timer in awaitingTimers.values { timer.cancel() }
     awaitingTimers = [:]
     let waiting = awaiting
@@ -1301,7 +1430,7 @@ public actor CnctChatClient {
     patch(next)
   }
 
-  /// Read the conversation in state again — after it closed, to learn whether it can be rated. A
+  /// Read the conversation in state again, after it closed, to learn whether it can be rated. A
   /// failure leaves state as it is: the thread is already right, and the rating waits for the next
   /// load.
   private func refreshConversation() async {
@@ -1309,7 +1438,11 @@ public actor CnctChatClient {
       let transcript = try? await conversation(id), current.conversation?.id == id
     else { return }
     var next = current
-    next.conversation = transcript.conversation
+    var conversation = transcript.conversation
+    // Closed stays closed: a read that races the close must not reopen it on screen.
+    conversation.status = .closed
+    conversation.closedAt = conversation.closedAt ?? current.conversation?.closedAt
+    next.conversation = conversation
     let stored = Set(transcript.messages.compactMap(\.clientKey))
     next.messages = transcript.messages + current.messages.filter { message in
       guard let key = message.clientKey, message.pending || message.failed else { return false }
@@ -1436,4 +1569,12 @@ extension CnctChatClient: CustomStringConvertible, CustomDebugStringConvertible,
   public nonisolated var customMirror: Mirror {
     Mirror(self, children: ["credentials": redacted, "state": state])
   }
+}
+
+/// How long a quiet connection is believed. Only the tests change it.
+struct CnctPatience: Sendable {
+  var pingEvery: TimeInterval = 25
+  /// How long the server has to answer a ping before the connection is taken for dead.
+  var answerWithin: TimeInterval = 10
+  var now: @Sendable () -> Date = { Date() }
 }
