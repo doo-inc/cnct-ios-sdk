@@ -167,6 +167,22 @@ struct QuietLineTests {
     await chat.dispose()
   }
 
+  @Test("is replaced by resume even where reading the session back fails")
+  func backFromSleepWithNoAnswer() async throws {
+    let clock = Clock()
+    let chat = client(inbox, clock: clock)
+    _ = try await live(chat)
+    #expect(await eventually { inbox.asked("session", "GET").count == 1 })
+    lines[0].cut()
+    clock.slept.set(300)
+    inbox.stub("GET session", 503, ["error": "No."])
+
+    await #expect(throws: CnctError.self) { try await chat.resume() }
+
+    #expect(await eventually { lines.count == 2 && chat.state.status == .live })
+    await chat.dispose()
+  }
+
   @Test("is asked by resume when it was heard from a moment ago")
   func asked() async throws {
     let chat = client(inbox, answerWithin: 0.3)

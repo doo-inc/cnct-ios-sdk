@@ -264,11 +264,10 @@ public actor CnctChatClient {
   /// to its pre-chat screen.
   @discardableResult
   public func resume() async throws -> Bool {
+    // First, because the read may go over a connection that died with the socket, and wait on it.
+    doubtTheLine()
     guard try await readBack() else { return false }
-    if !hasEnded {
-      doubtTheLine()
-      connect()
-    }
+    if !hasEnded { connect() }
     return true
   }
 
