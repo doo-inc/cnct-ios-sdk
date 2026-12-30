@@ -12,14 +12,19 @@ import Foundation
 /// right about one of them.
 public final class CnctTransport: Sendable {
   public let config: CnctConfig
-  private let session: URLSession
+  private let sessions: Sessions
+  private var session: URLSession { sessions.current }
 
   /// `session` defaults to `URLSession.shared`. Pass your own for a custom configuration — or, in a
   /// test, one whose `protocolClasses` answers without a network.
   public init(config: CnctConfig, session: URLSession = .shared) {
     self.config = config
-    self.session = session
+    self.sessions = Sessions(session)
   }
+
+  /// Leave the connections kept from earlier requests behind. One of this app's has died without a word,
+  /// so the rest may have as well, and the next request on one of those would only time out.
+  func connectAfresh() { sessions.renew() }
 
   public func get(_ path: String, query: [String: Any?] = [:], headers: [String: String] = [:]) async throws
     -> CnctJSON
@@ -251,6 +256,37 @@ private final class TaskBox: @unchecked Sendable {
     defer { lock.unlock() }
     cancelled = true
     task?.cancel()
+  }
+}
+
+/// The session requests go out on: the one this was given, then copies of it. A connection belongs to
+/// its session, and there is no other way to be rid of one. `flush` promises it, and leaves them.
+private final class Sessions: @unchecked Sendable {
+  private let lock = NSLock()
+  private let given: URLSession
+  private var copy: URLSession?
+
+  init(_ given: URLSession) { self.given = given }
+
+  /// A session keeps its delegate until it is told there is nothing more to come.
+  deinit { copy?.finishTasksAndInvalidate() }
+
+  var current: URLSession {
+    lock.lock()
+    defer { lock.unlock() }
+    return copy ?? given
+  }
+
+  /// The delegate comes along, because it is where an app checks certificates. What is under way on the
+  /// session before is left to finish.
+  func renew() {
+    let next = URLSession(
+      configuration: given.configuration, delegate: given.delegate, delegateQueue: given.delegateQueue)
+    lock.lock()
+    let before = copy
+    copy = next
+    lock.unlock()
+    before?.finishTasksAndInvalidate()
   }
 }
 

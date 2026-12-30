@@ -17,6 +17,8 @@ final class FakeSocket: CnctSocket, @unchecked Sendable {
   private let lock = NSLock()
   private var written: [String] = []
   private var closedWith: Int?
+  private var asked = 0
+  private var cutOff = false
   /// Called with every frame the client writes, for a server that answers as it goes.
   private let onFrame: (@Sendable (FakeSocket, CnctJSON) -> Void)?
 
@@ -37,6 +39,27 @@ final class FakeSocket: CnctSocket, @unchecked Sendable {
     sent.map { (try? JSONDecoder().decode(CnctJSON.self, from: Data($0.utf8))) ?? .null }
   }
 
+  /// How often the client asked for a sign of life. Those frames are not in ``sent``: they go out
+  /// beside whatever a test is about.
+  var pings: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return asked
+  }
+
+  /// Dead, with neither end told: nothing the client writes arrives, and nothing reaches it.
+  func cut() {
+    lock.lock()
+    defer { lock.unlock() }
+    cutOff = true
+  }
+
+  private var isCut: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cutOff
+  }
+
   func clearSent() {
     lock.lock()
     defer { lock.unlock() }
@@ -50,7 +73,9 @@ final class FakeSocket: CnctSocket, @unchecked Sendable {
     return closedWith
   }
 
-  func push(_ text: String) { continuation.yield(.message(text)) }
+  func push(_ text: String) {
+    if !isCut { continuation.yield(.message(text)) }
+  }
 
   func push(_ frame: CnctJSON) {
     push(String(decoding: try! JSONEncoder().encode(frame), as: UTF8.self))
@@ -62,10 +87,13 @@ final class FakeSocket: CnctSocket, @unchecked Sendable {
   }
 
   func send(_ text: String) {
+    let frame = (try? JSONDecoder().decode(CnctJSON.self, from: Data(text.utf8))) ?? .null
+    let isPing = frame["type"] == "ping"
     lock.lock()
-    written.append(text)
+    if isPing { asked += 1 } else { written.append(text) }
     lock.unlock()
-    onFrame?(self, (try? JSONDecoder().decode(CnctJSON.self, from: Data(text.utf8))) ?? .null)
+    guard !isCut else { return }
+    if isPing { push(["type": "pong"]) } else { onFrame?(self, frame) }
   }
 
   func close(code: Int, reason: String?) {
